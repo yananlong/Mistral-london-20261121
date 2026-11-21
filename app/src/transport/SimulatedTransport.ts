@@ -1,4 +1,4 @@
-import { ACK_TEXT, HUB_EMPTY_TEXT, HUB_ERROR_TEXT, HUB_NICKNAME, MAX_MESSAGE_BYTES, utf8Bytes, encodeLocationShare } from '../protocol';
+import { ACK_TEXT, encodeSOS, HUB_EMPTY_TEXT, HUB_ERROR_TEXT, HUB_NICKNAME, MAX_MESSAGE_BYTES, utf8Bytes, encodeLocationShare } from '../protocol';
 import { composeAnswer, parseQuestion } from './simulatedHub';
 import { HubMode, InboundMessage, Peer, SimulationControls, Transport, TransportEvent, peerId, PeerId } from './types';
 
@@ -15,7 +15,10 @@ const ANSWERS: Record<string, string> = {
   food: '1. Keep the fridge and freezer doors closed.\n2. A fridge usually keeps food cold for about 4 hours without power.\n3. Discard perishable food if it has been too warm or you are unsure. Never taste food to check it is safe.',
   carbon: '1. Get everyone into fresh air immediately. Do not re-enter the building.\n2. Signs include headache, dizziness, nausea, weakness, confusion and breathlessness.\n3. Call 999 or 112 if you can and say you suspect carbon monoxide poisoning.',
   burn: '1. Cool the burn under cool or lukewarm running water for 20 minutes.\n2. Remove jewellery and loose clothing near it, leaving anything stuck to the skin.\n3. Cover loosely with cling film laid over it. Use no ice or creams. Seek urgent help for a large, deep, chemical or electrical burn.',
-  generic: '1. Move away from immediate danger if you can do so safely.\n2. Contact 999 or 112 if you can reach them.\n3. Ask people nearby for help and follow local emergency instructions when available. This is a canned demo response; no model has run.',
+  charge: '1. Southwark Library, about 300 m away, has generator power until 6pm. Bring your own cable.\n2. Turn on low power mode and lower your screen brightness.\n3. Close apps you are not using.',
+  shelter: '1. Harper Road rest centre, under 1 km away, is open all night with beds and hot drinks.\n2. Bring warm layers, any medicines and your phone charger.',
+  tube: '1. No tubes are running in central London.\n2. Buses are running, but expect long waits.',
+  generic: '1. Move away from immediate danger if you can do so safely.\n2. If someone is in danger, press SOS.\n3. Ask people nearby for help and follow local instructions when they come. This is an example answer; no model has run.',
 };
 
 function answerFor(question: string): string {
@@ -23,7 +26,8 @@ function answerFor(question: string): string {
   const topic = /water|drink/.test(text) ? 'water' : /bleed/.test(text) ? 'bleeding'
     : /warm|power/.test(text) && !/food|fridge/.test(text) ? 'warm'
     : /fridge|food/.test(text) ? 'food' : /carbon|monoxide/.test(text) ? 'carbon'
-    : /burn/.test(text) ? 'burn' : 'generic';
+    : /burn/.test(text) ? 'burn' : /charg|battery/.test(text) ? 'charge' : /shelter|sleep/.test(text) ? 'shelter'
+    : /tube|train|bus/.test(text) ? 'tube' : 'generic';
   return ANSWERS[topic];
 }
 
@@ -35,6 +39,7 @@ export class SimulatedTransport implements Transport, SimulationControls {
   private timers = new Set<ReturnType<typeof setTimeout>>();
   private mode: HubMode = 'online';
   private state: 'running' | 'stopped' = 'stopped';
+  private bluetooth = true;
   private phoneNearby = true;
   private serial = 0;
   private hubAvailableAt = 0;
@@ -51,12 +56,12 @@ export class SimulatedTransport implements Transport, SimulationControls {
 
   private emit(event: TransportEvent): void { this.listeners.forEach(listener => listener(event)); }
   private peers(): Peer[] { return [...(this.phoneNearby ? [PHONE] : []), ...(this.mode === 'offline' ? [] : [HUB])]; }
-  private announcePeers(): void { if (this.state === 'running') this.emit({ type: 'peers', peers: this.peers() }); }
+  private announcePeers(): void { if (this.state === 'running') this.emit({ type: 'peers', peers: this.bluetooth ? this.peers() : [] }); }
 
   async start(_nickname: string): Promise<void> {
     this.emit({ type: 'state', state: 'starting' });
     this.state = 'running';
-    this.emit({ type: 'state', state: 'running' });
+    this.emit({ type: 'state', state: this.bluetooth ? 'running' : 'bluetooth_off' });
     this.announcePeers();
   }
 
@@ -72,7 +77,7 @@ export class SimulatedTransport implements Transport, SimulationControls {
   private later(delay: number, callback: () => void): void {
     const timer = setTimeout(() => {
       this.timers.delete(timer);
-      if (this.state === 'running') callback();
+      if (this.state === 'running' && this.bluetooth) callback();
     }, delay);
     this.timers.add(timer);
   }
@@ -82,7 +87,10 @@ export class SimulatedTransport implements Transport, SimulationControls {
     this.emit({ type: 'message', message });
   }
 
-  private checkRunning(): void { if (this.state !== 'running') throw new Error('The link is stopped. Start it before sending.'); }
+  private checkRunning(): void {
+    if (this.state !== 'running') throw new Error('The link is stopped. Start it before sending.');
+    if (!this.bluetooth) throw new Error('Bluetooth is off.');
+  }
   private checkMessage(text: string): void { if (utf8Bytes(text) > MAX_MESSAGE_BYTES) throw new Error('The message exceeds the mesh byte limit.'); }
 
   async sendPublic(text: string): Promise<void> {
@@ -116,10 +124,21 @@ export class SimulatedTransport implements Transport, SimulationControls {
   getHubMode(): HubMode { return this.mode; }
   setHubMode(mode: HubMode): void { this.mode = mode; this.announcePeers(); }
   setPhoneNearby(nearby: boolean): void { this.phoneNearby = nearby; this.announcePeers(); }
+  isBluetoothOn(): boolean { return this.bluetooth; }
+  setBluetooth(on: boolean): void {
+    this.bluetooth = on;
+    if (this.state !== 'running') return;
+    this.emit({ type: 'state', state: on ? 'running' : 'bluetooth_off' });
+    this.announcePeers();
+  }
+  private phoneCanSend(): boolean { return this.state === 'running' && this.bluetooth && this.phoneNearby; }
   sendPhoneMessage(channel: 'public' | 'private'): void {
-    if (this.state === 'running' && this.phoneNearby) this.inbound(PHONE, 'I’m at the north gate. Are you nearby?', channel);
+    if (this.phoneCanSend()) this.inbound(PHONE, 'I’m at the cathedral gate. Are you nearby?', channel);
   }
   sendPhoneLocation(): void {
-    if (this.state === 'running' && this.phoneNearby) this.inbound(PHONE, encodeLocationShare('I’m at the north gate', 51.5055, -0.1195), 'private');
+    if (this.phoneCanSend()) this.inbound(PHONE, encodeLocationShare('I’m at the cathedral gate', 51.5058, -0.0894), 'private');
+  }
+  sendPhoneSos(): void {
+    if (this.phoneCanSend()) this.inbound(PHONE, encodeSOS({ lat: 51.5049, lon: -0.0880 }), 'public');
   }
 }

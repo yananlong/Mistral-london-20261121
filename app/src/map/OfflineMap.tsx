@@ -1,6 +1,7 @@
-import { Notice } from '../components/ui';
+import { SchematicMap } from './SchematicMap';
 import { OfflineMapProps } from './types';
 
-export default function OfflineMap(_props: OfflineMapProps) {
-  return <Notice>Offline map needs a development build. Your position and shared pins are listed below.</Notice>;
+/** Web and Expo Go: no MapLibre, so the places are drawn in the right direction on a plain field. */
+export default function OfflineMap({ points, height }: OfflineMapProps) {
+  return <SchematicMap points={points} height={height} />;
 }

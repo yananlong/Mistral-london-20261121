@@ -1,10 +1,11 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react-native';
 import { MeshApp } from '../src/AppShell';
-import { demoLocation, fixedLocation, LocationSource } from '../src/location/LocationStore';
-import { ACK_TEXT, ACK_TIMEOUT_MS, ANSWER_LABEL, ANSWER_TIMEOUT_MS, decodeLocationShare, HUB_NICKNAME, MAX_MESSAGE_BYTES } from '../src/protocol';
-import { DISCLAIMER } from '../src/screens/AskScreen';
+import { AI_SOURCE } from '../src/components/Thread';
+import { config } from '../src/config';
+import { demoLocation, DEMO_POSITION, fixedLocation, LocationSource } from '../src/location/LocationStore';
+import { ACK_TEXT, ACK_TIMEOUT_MS, ANSWER_LABEL, ANSWER_TIMEOUT_MS, decodeLocationShare, encodeLoc, HUB_NICKNAME, MAX_MESSAGE_BYTES, SOS_CANCEL_NOTE, SOS_NOTE } from '../src/protocol';
 import { AppRuntime } from '../src/store/Runtime';
-import { HUB_ID, SimulatedTransport } from '../src/transport/SimulatedTransport';
+import { HUB_ID, PHONE_B_ID, SimulatedTransport } from '../src/transport/SimulatedTransport';
 import { createTransport } from '../src/transport/factory';
 import { TransportEvent } from '../src/transport/types';
 
@@ -23,13 +24,16 @@ class OutOfOrderTransport extends SimulatedTransport {
     });
   }
 }
-const button = (name: string) => screen.getByRole('button', { name });
-const tap = async (name: string) => { await fireEvent.press(button(name)); };
-const pressTab = async (name: string) => { await fireEvent.press(screen.getByRole('tab', { name })); };
-const openChats = async () => { await pressTab('Chats'); };
-const openAsk = async () => { await pressTab('Info'); await fireEvent.press(screen.getByRole('tab', { name: 'Ask' })); };
-const openLocate = async () => { await pressTab('Info'); await fireEvent.press(screen.getByRole('tab', { name: 'Locate' })); };
+const button = (name: string | RegExp) => screen.getByRole('button', { name });
+const tap = async (name: string | RegExp) => { await fireEvent.press(button(name)); };
 const advance = async (ms: number) => { await act(async () => { jest.advanceTimersByTime(ms); }); };
+const askBox = () => screen.getByLabelText('Ask anything');
+async function ask(text: string) {
+  await fireEvent.changeText(askBox(), text);
+  await tap('Send');
+}
+const hubReply = (runtime: AppRuntime, text: string) =>
+  runtime.ask.receive({ id: `${text}-${Math.random()}`, from: HUB_ID, fromNickname: HUB_NICKNAME, text, channel: 'private', receivedAt: Date.now() });
 
 beforeEach(() => { jest.useFakeTimers(); });
 afterEach(async () => { await cleanup(); jest.clearAllTimers(); jest.useRealTimers(); });
@@ -40,362 +44,355 @@ test('the app falls back to the simulated link when the native module is unavail
   expect(selection.simulation).toBeDefined();
 });
 
-describe('Ask on the real simulated link', () => {
-  test('the disclaimer stays outside the scrolling content', async () => {
+describe('the home screen follows design/components.html', () => {
+  test('briefing first: one big line, one fact, three questions, unknowns say Not known yet', async () => {
     await launch();
-    await openAsk();
-    expect(screen.getByText(DISCLAIMER)).toBeTruthy();
-    expect(within(screen.getByTestId('main-scroll')).queryByText(DISCLAIMER)).toBeNull();
+    expect(screen.getByText('Power disruption.')).toBeTruthy();
+    expect(screen.getByText('Across the UK, since 2:20pm.')).toBeTruthy();
+    expect(screen.getByText('What happened?')).toBeTruthy();
+    expect(screen.getByText('No power, mobile signal or internet anywhere in the UK.')).toBeTruthy();
+    expect(screen.getAllByText('Not known yet')).toHaveLength(2);
   });
 
-  test('a suggestion goes from Sent to Received by hub to Answered with the label', async () => {
+  test('six topics say whether there is anything to find yet', async () => {
     await launch();
-    await openAsk();
-    expect(screen.getByText('Simulated link')).toBeTruthy();
-    expect(screen.getByText(DISCLAIMER)).toBeTruthy();
-    await tap('Make water safe to drink');
-    expect(screen.getByText('Sent')).toBeTruthy();
+    expect(button('Water. 2 places')).toBeTruthy();
+    expect(button('Charge phone. Nothing yet')).toBeTruthy();
+    expect(button('Food. Nothing yet')).toBeTruthy();
+    expect(button('Family. Send a message')).toBeTruthy();
+    expect(button('Shelter. 1 place')).toBeTruthy();
+    expect(button('First aid. On your phone')).toBeTruthy();
+  });
+
+  test('never talks about the connection: no online, connected, counts or hub; SOS and the question box are always there', async () => {
+    await launch();
+    for (const word of [/online/i, /connected/i, /nearby ·/i, /\bhub\b/i, /\bmesh\b/i, /signal bars/i]) expect(screen.queryByText(word)).toBeNull();
+    expect(screen.queryByText('Not getting through right now')).toBeNull();
+    expect(button('SOS. Ask for help')).toBeTruthy();
+    expect(askBox()).toBeTruthy();
+    expect(within(screen.getByTestId('main-scroll')).queryByLabelText('Ask anything')).toBeNull();
+    expect(screen.getByText('Demo')).toBeTruthy();
+  });
+
+  test('news arriving replaces Not known yet and marks it New', async () => {
+    const { runtime } = await launch();
+    expect(screen.queryByText('New')).toBeNull();
+    await act(() => runtime.news.set('all'));
+    expect(screen.getByText('A fault in the national grid. Engineers are on site.')).toBeTruthy();
+    expect(screen.getByText('New')).toBeTruthy();
+    expect(button('Charge phone. 2 places')).toBeTruthy();
+  });
+});
+
+describe('asking: each message shows what happened to it', () => {
+  test('Sending, then Delivered, then Answered, with the AI label', async () => {
+    await launch();
+    await ask('How do I make water safe to drink?');
+    expect(screen.getByText('Sending')).toBeTruthy();
+    expect(askBox()).toHaveProp('value', '');
     await advance(800);
-    expect(screen.getByText('Received by hub')).toBeTruthy();
+    expect(screen.getByText('Delivered')).toBeTruthy();
     await advance(2500);
     expect(screen.getByText('Answered')).toBeTruthy();
-    expect(screen.getByText(ANSWER_LABEL)).toBeTruthy();
     expect(screen.getByText(/1\. Use sealed bottled water/)).toBeTruthy();
-    expect(screen.getByText('3s elapsed')).toBeTruthy();
-    expect(button('Ask another question')).toBeTruthy();
+    expect(screen.getByText(new RegExp(AI_SOURCE.replace('.', '\\.')))).toBeTruthy();
   });
 
-  test('out-of-order simulated mesh parts show progress and assemble the full answer', async () => {
+  test('out-of-order answer parts show progress, then the full answer', async () => {
     await launch({}, demoLocation, new OutOfOrderTransport());
-    await openAsk();
-    await tap('Make water safe to drink');
+    await ask('How do I make water safe to drink?');
     await advance(3300);
-    expect(screen.getByText('Received by hub')).toBeTruthy();
+    expect(screen.getByText('Delivered')).toBeTruthy();
     expect(screen.getByText('Answer arriving, 2 of 3')).toBeTruthy();
     await advance(100);
     expect(screen.getByText('Answered')).toBeTruthy();
     expect(screen.getByText('1. Use sealed bottled water if you have it.\n2. Boiling does not remove chemicals. Avoid water that may be chemically contaminated.\n3. For clear water with a biological risk, bring it to a rolling boil for at least 1 minute, then let it cool in a clean, covered container.')).toBeTruthy();
   });
 
-  test('remembers a hub that goes offline, times out, retries and answers', async () => {
-    const { transport } = await launch();
-    await act(() => transport.setHubMode('offline'));
-    await openAsk();
-    await tap('Stop heavy bleeding');
-    expect(screen.getByText('Sent')).toBeTruthy();
-    await advance(ACK_TIMEOUT_MS - 1);
-    expect(screen.getByText('Sent')).toBeTruthy();
-    await advance(1);
-    expect(screen.getByText('Hub not reachable')).toBeTruthy();
-    expect(transport.sent[0].to).toBe(HUB_ID);
-    await act(() => transport.setHubMode('online'));
-    await tap('Retry');
-    await advance(3300);
-    expect(screen.getByText('Answered')).toBeTruthy();
-    expect(transport.sent[1].text).toBe(transport.sent[0].text);
-  });
-
-  test('hub error becomes Hub could not answer with retry', async () => {
-    await launch({ hubMode: 'error' });
-    await openAsk();
-    await tap('Treat a burn');
-    await advance(800);
-    expect(screen.getByText('Received by hub')).toBeTruthy();
-    await advance(2500);
-    expect(screen.getByText('Hub could not answer')).toBeTruthy();
-    expect(button('Retry')).toBeTruthy();
-  });
-
-  test('attachment is off by default, then adds a valid loc line to the hub wire', async () => {
-    const { transport } = await launch();
-    await openAsk();
-    const toggle = screen.getByRole('switch', { name: 'Attach my location' });
-    expect(toggle).toHaveProp('value', false);
-    await fireEvent(toggle, 'valueChange', true);
-    await tap('Keep warm with no power');
-    const wire = transport.hubInbox[0];
-    expect(wire.split('\n').pop()).toBe('loc: 51.50070,-0.12460');
-    expect(decodeLocationShare(wire)).toEqual({ note: 'How do I keep warm with no power?', lat: 51.5007, lon: -0.1246 });
-  });
-
-  test('a new question switches location attachment off again', async () => {
-    const { transport } = await launch();
-    await openAsk();
-    await fireEvent(screen.getByRole('switch', { name: 'Attach my location' }), 'valueChange', true);
-    await tap('Make water safe to drink');
-    expect(decodeLocationShare(transport.hubInbox[0])).not.toBeNull();
-    await advance(3300);
-    await tap('Ask another question');
-    expect(screen.getByRole('switch', { name: 'Attach my location' })).toHaveProp('value', false);
-    await tap('Stop heavy bleeding');
-    expect(decodeLocationShare(transport.hubInbox[1])).toBeNull();
-  });
-
-  test('without attachment no coordinates travel to the hub', async () => {
-    const { transport } = await launch();
-    await openAsk();
-    await tap('Carbon monoxide signs');
-    expect(decodeLocationShare(transport.hubInbox[0])).toBeNull();
-  });
-
-  test('looks for the hub before its first sighting', async () => {
+  test('before any answerer is in range, a question waits as Not sent yet and goes by itself later', async () => {
     const { transport } = await launch({ hubMode: 'offline' });
-    await openAsk();
-    expect(screen.getByText(/Looking for the hub/)).toBeTruthy();
-    expect(button('Make water safe to drink')).toBeDisabled();
+    await ask('How do I treat a burn?');
+    expect(screen.getByText('Not sent yet')).toBeTruthy();
+    expect(screen.getByText('Not getting through right now')).toBeTruthy();
     expect(transport.sent).toHaveLength(0);
     await act(() => transport.setHubMode('online'));
-    expect(button('Make water safe to drink')).toBeEnabled();
-  });
-
-  test('status and timers survive leaving Ask', async () => {
-    await launch();
-    await openAsk();
-    await tap('Food after a power cut');
-    await openChats();
+    expect(transport.hubInbox).toEqual(['How do I treat a burn?']);
+    expect(screen.queryByText('Not getting through right now')).toBeNull();
     await advance(3300);
-    await openAsk();
     expect(screen.getByText('Answered')).toBeTruthy();
-    expect(screen.getByText(/1\. Keep the fridge/)).toBeTruthy();
-    await tap('Ask another question');
-    expect(button('Make water safe to drink')).toBeTruthy();
   });
 
-  test('after an ack, a missing answer fails at the answer timeout', async () => {
+  test('no acknowledgement: Not sent yet, keeps trying by itself, and sends again when the answerer is back', async () => {
+    const { transport } = await launch();
+    await act(() => transport.setHubMode('offline'));
+    await ask('How do I stop heavy bleeding?');
+    expect(screen.getByText('Sending')).toBeTruthy();
+    await advance(ACK_TIMEOUT_MS - 1);
+    expect(screen.getByText('Sending')).toBeTruthy();
+    await advance(1);
+    expect(screen.getByText('Not sent yet')).toBeTruthy();
+    expect(screen.getByText('Not getting through right now')).toBeTruthy();
+    expect(transport.sent[0].to).toBe(HUB_ID);
+    await advance(config.retryIntervalMs);
+    expect(transport.sent).toHaveLength(2);
+    expect(screen.getByText('Sending')).toBeTruthy();
+    await advance(ACK_TIMEOUT_MS);
+    await act(() => transport.setHubMode('online'));
+    expect(transport.sent).toHaveLength(3);
+    expect(transport.sent[2].text).toBe(transport.sent[0].text);
+    await advance(3300);
+    expect(screen.getByText('Answered')).toBeTruthy();
+  });
+
+  test('a question that has not got through can be cancelled', async () => {
+    const { runtime } = await launch({ hubMode: 'offline' });
+    await ask('Is the tube running?');
+    await tap('Cancel this question');
+    expect(screen.queryByText('Is the tube running?')).toBeNull();
+    expect(runtime.ask.getSnapshot().state).toBe('idle');
+  });
+
+  test('no answer: says so plainly, and Ask again sends the same question', async () => {
+    const { transport } = await launch({ hubMode: 'error' });
+    await ask('How do I treat a burn?');
+    await advance(800);
+    expect(screen.getByText('Delivered')).toBeTruthy();
+    await advance(2500);
+    expect(screen.getByText('No answer this time.')).toBeTruthy();
+    await act(() => transport.setHubMode('online'));
+    await tap('Ask again');
+    expect(transport.hubInbox).toEqual(['How do I treat a burn?', 'How do I treat a burn?']);
+    await advance(3300);
+    expect(screen.getByText('Answered')).toBeTruthy();
+  });
+
+  test('after an ack, a missing answer ends as no answer at the answer timeout', async () => {
     const { runtime, transport } = await launch();
-    await openAsk();
-    await tap('Make water safe to drink');
+    await ask('How do I make water safe to drink?');
     await advance(800);
     await act(() => transport.setHubMode('offline'));
     await advance(ANSWER_TIMEOUT_MS - 1);
-    expect(screen.getByText('Received by hub')).toBeTruthy();
-    await act(() => runtime.ask.receive({ id: 'partial', from: HUB_ID, fromNickname: HUB_NICKNAME, text: '(1/3) First part', channel: 'private', receivedAt: Date.now() }));
+    expect(screen.getByText('Delivered')).toBeTruthy();
+    await act(() => hubReply(runtime, '(1/3) First part'));
     expect(screen.getByText('Answer arriving, 1 of 3')).toBeTruthy();
     await advance(1);
-    expect(screen.getByText('Hub could not answer')).toBeTruthy();
+    expect(screen.getByText('No answer this time.')).toBeTruthy();
   });
 
-  test('allows a late answer after an unreachable timeout and ignores duplicate replies', async () => {
+  test('a late answer after Not sent yet still lands, and duplicates are ignored', async () => {
     const { runtime, transport } = await launch();
     await act(() => transport.setHubMode('offline'));
-    await openAsk();
-    await tap('Treat a burn');
+    await ask('How do I treat a burn?');
     await advance(ACK_TIMEOUT_MS);
-    const reply = (text: string) => runtime.ask.receive({ id: 'late', from: HUB_ID, fromNickname: HUB_NICKNAME, text, channel: 'private', receivedAt: Date.now() });
-    await act(() => { reply(`(2/2) ${ANSWER_LABEL}`); reply('(1/2) 1. A late answer.'); });
+    await act(() => { hubReply(runtime, `(2/2) ${ANSWER_LABEL}`); hubReply(runtime, '(1/2) 1. A late answer.'); });
     expect(screen.getByText('Answered')).toBeTruthy();
-    await act(() => { reply(ACK_TEXT); reply('(1/2) 1. Duplicate answer.'); reply(`(2/2) ${ANSWER_LABEL}`); });
+    await act(() => { hubReply(runtime, ACK_TEXT); hubReply(runtime, '(1/2) 1. Duplicate answer.'); hubReply(runtime, `(2/2) ${ANSWER_LABEL}`); });
     expect(screen.getByText('1. A late answer.')).toBeTruthy();
     expect(screen.queryByText('1. Duplicate answer.')).toBeNull();
   });
 
-  test('retry discards the previous attempt’s partial answer', async () => {
+  test('a retry discards the previous attempt’s partial answer', async () => {
     const { runtime, transport } = await launch();
     await act(() => transport.setHubMode('offline'));
-    await openAsk();
-    await tap('Treat a burn');
+    await ask('How do I treat a burn?');
     await advance(ACK_TIMEOUT_MS);
-    const reply = (text: string) => runtime.ask.receive({ id: text, from: HUB_ID, fromNickname: HUB_NICKNAME, text, channel: 'private', receivedAt: Date.now() });
-    await act(() => reply('(1/2) Old answer'));
+    await act(() => hubReply(runtime, '(1/2) Old answer'));
     expect(screen.getByText('Answer arriving, 1 of 2')).toBeTruthy();
-    await tap('Retry');
+    await act(() => runtime.ask.retry());
     expect(screen.queryByText('Answer arriving, 1 of 2')).toBeNull();
-    await act(() => reply(`(2/2) ${ANSWER_LABEL}`));
+    await act(() => hubReply(runtime, `(2/2) ${ANSWER_LABEL}`));
     expect(screen.queryByText('Answered')).toBeNull();
-    await act(() => reply('(1/2) New answer'));
-    expect(screen.getByText('Answered')).toBeTruthy();
+    await act(() => hubReply(runtime, '(1/2) New answer'));
     expect(screen.getByText('New answer')).toBeTruthy();
   });
 
-  test('reset discards partial answers before a new question', async () => {
-    const { runtime, transport } = await launch();
-    await act(() => transport.setHubMode('offline'));
-    await openAsk();
-    await tap('Treat a burn');
-    await advance(ACK_TIMEOUT_MS);
-    const reply = (text: string) => runtime.ask.receive({ id: text, from: HUB_ID, fromNickname: HUB_NICKNAME, text, channel: 'private', receivedAt: Date.now() });
-    await act(() => reply('(1/2) Previous answer'));
-    await tap('Ask another question');
-    await tap('Stop heavy bleeding');
-    await act(() => reply(`(2/2) ${ANSWER_LABEL}`));
-    expect(screen.queryByText('Answered')).toBeNull();
-    await act(() => reply('(1/2) Current answer'));
-    expect(screen.getByText('Answered')).toBeTruthy();
-    expect(screen.getByText('Current answer')).toBeTruthy();
+  test('answered questions stay in the thread when you ask the next one', async () => {
+    const { transport } = await launch();
+    await ask('Is fridge food safe after a power cut?');
+    await advance(3300);
+    await ask('How do I make water safe to drink?');
+    await advance(3300);
+    expect(screen.getAllByText('Answered')).toHaveLength(2);
+    expect(screen.getByText(/1\. Keep the fridge/)).toBeTruthy();
+    expect(screen.getByText(/1\. Use sealed bottled water/)).toBeTruthy();
+    expect(transport.hubInbox).toHaveLength(2);
   });
 
-  test('emoji questions stop at 200 bytes and fit with an attached location', async () => {
+  test('one question at a time: a second one waits for the first', async () => {
     const { transport } = await launch();
-    await openAsk();
-    await fireEvent(screen.getByRole('switch', { name: 'Attach my location' }), 'valueChange', true);
-    await fireEvent.changeText(screen.getByLabelText('Your question'), `${'😀'.repeat(50)}extra`);
-    expect(screen.getByLabelText('Your question')).toHaveProp('value', '😀'.repeat(50));
-    expect(screen.getByText('0 bytes remaining')).toBeTruthy();
-    await tap('Send question');
-    expect(transport.hubInbox[0]).toBe(`${'😀'.repeat(50)}\nloc: 51.50070,-0.12460`);
+    await ask('How do I treat a burn?');
+    await ask('Is the tube running?');
+    expect(screen.getByText('One question at a time. Your last one is still on its way.')).toBeTruthy();
+    expect(askBox()).toHaveProp('value', 'Is the tube running?');
+    expect(transport.hubInbox).toHaveLength(1);
+  });
+
+  test('location is off by default; switched on, the loc line goes with that one question only', async () => {
+    const { transport } = await launch();
+    const toggle = () => screen.getByRole('switch', { name: 'Include where I am' });
+    expect(toggle()).not.toBeChecked();
+    await ask('How do I keep warm with no power?');
+    expect(decodeLocationShare(transport.hubInbox[0])).toBeNull();
+    await advance(3300);
+    await fireEvent.press(toggle());
+    expect(screen.getByText('Where you are goes with this question.')).toBeTruthy();
+    await ask('How do I keep warm with no power?');
+    expect(transport.hubInbox[1].split('\n').pop()).toBe(encodeLoc(DEMO_POSITION.lat, DEMO_POSITION.lon));
+    expect(toggle()).not.toBeChecked();
+  });
+
+  test('the question box stops at 200 bytes and still fits a location line', async () => {
+    const { transport } = await launch();
+    await fireEvent.press(screen.getByRole('switch', { name: 'Include where I am' }));
+    await fireEvent.changeText(askBox(), `${'😀'.repeat(50)}extra`);
+    expect(askBox()).toHaveProp('value', '😀'.repeat(50));
+    await tap('Send');
+    expect(transport.hubInbox[0]).toBe(`${'😀'.repeat(50)}\n${encodeLoc(DEMO_POSITION.lat, DEMO_POSITION.lon)}`);
     expect(new TextEncoder().encode(transport.hubInbox[0]).length).toBeLessThanOrEqual(MAX_MESSAGE_BYTES);
   });
 
-  test('an over-limit question cannot bypass the composer', async () => {
+  test('an over-limit question cannot bypass the box', async () => {
     const { runtime, transport } = await launch();
-    await act(() => runtime.ask.submit('😀'.repeat(51), null));
+    await act(() => { runtime.ask.submit('😀'.repeat(51), null); runtime.ask.ask('😀'.repeat(51), null); });
     expect(transport.sent).toHaveLength(0);
     expect(runtime.ask.getSnapshot().state).toBe('idle');
   });
 });
 
-describe('Talk', () => {
-  test('no peers shows No one nearby', async () => {
-    await launch({ hubMode: 'offline', phoneNearby: false });
-    await openChats();
-    expect(screen.getByText('No one nearby')).toBeTruthy();
+describe('what you can find', () => {
+  test('a topic opens on its map, every place numbered, with how far the walk is and who said so', async () => {
+    await launch();
+    await tap('Water. 2 places');
+    expect(screen.getByText('Where can I get drinking water?')).toBeTruthy();
+    expect(screen.getByLabelText(/Map: 2 places/)).toBeTruthy();
+    expect(screen.getByText('Southwark Cathedral')).toBeTruthy();
+    expect(screen.getAllByText(/m, \d+ min walk/)).toHaveLength(2);
+    expect(screen.getAllByText('From Southwark Council, 2:30pm')).toHaveLength(2);
+    await tap('Close');
+    expect(screen.queryByText('Southwark Cathedral')).toBeNull();
   });
-  test('a sent public message appears in the thread', async () => {
+
+  test('nothing shared yet: says so, and Ask anyway sends the topic question', async () => {
     const { transport } = await launch();
-    await openChats();
-    await fireEvent.changeText(screen.getByLabelText('Message'), 'We are safe at the gate.');
-    await tap('Send message');
-    expect(screen.getByText('We are safe at the gate.')).toBeTruthy();
-    expect(transport.sent[0]).toEqual({ to: 'public', text: 'We are safe at the gate.' });
+    await tap('Food. Nothing yet');
+    expect(screen.getByText('Nobody has shared this yet.')).toBeTruthy();
+    await tap('Ask anyway: Where can I get food?');
+    expect(transport.hubInbox).toEqual(['Where can I get food?']);
+    expect(screen.getByText('Where can I get food?')).toBeTruthy();
   });
-  test('the composer stops at 255 bytes and an over-limit message cannot be sent', async () => {
-    const { runtime, transport } = await launch();
-    await openChats();
-    await fireEvent.changeText(screen.getByLabelText('Message'), `${'😀'.repeat(63)}abcde`);
-    expect(screen.getByLabelText('Message')).toHaveProp('value', `${'😀'.repeat(63)}abc`);
-    expect(screen.getByText('0 bytes remaining')).toBeTruthy();
-    await tap('Send message');
-    expect(new TextEncoder().encode(transport.sent[0].text).length).toBe(MAX_MESSAGE_BYTES);
-    await expect(runtime.mesh.send('public', '😀'.repeat(64))).rejects.toThrow();
+
+  test('an answer about a place carries a map card that opens the same map', async () => {
+    const { runtime } = await launch();
+    await act(() => runtime.news.set('all'));
+    await ask('Where can I charge my phone?');
+    await advance(3300);
+    await tap('Open map of Southwark Library');
+    expect(screen.getByText("Guy's Hospital")).toBeTruthy();
+  });
+
+  test('first aid is on the phone and works with Bluetooth off, one guide at a time', async () => {
+    const { transport } = await launch();
+    await act(() => transport.setBluetooth(false));
+    await tap('First aid. On your phone');
+    await tap('Bleeding');
+    expect(screen.getByText('Press hard on the wound with a clean cloth.')).toBeTruthy();
+    await tap('Burns');
+    expect(screen.queryByText('Press hard on the wound with a clean cloth.')).toBeNull();
+    expect(screen.getByText('Cool the burn under cool running water for 20 minutes.')).toBeTruthy();
+  });
+});
+
+describe('family and people nearby', () => {
+  test('I\'m OK goes to everyone nearby by default and says who has it', async () => {
+    const { transport } = await launch();
+    await tap('Family. Send a message');
+    await tap("Send I'm OK to everyone nearby");
+    expect(transport.sent).toEqual([{ to: 'public', text: "I'm OK." }]);
+    expect(screen.getAllByText('Sent to everyone nearby').length).toBeGreaterThan(0);
+  });
+
+  test('pick a person, then send where you are only after confirming', async () => {
+    const { transport } = await launch();
+    await act(() => transport.sendPhoneMessage('private'));
+    await tap('Family. Send a message');
+    await tap('Phone B');
+    await tap('Send where I am to Phone B');
+    expect(transport.sent).toHaveLength(0);
+    await tap('Send my location');
+    expect(transport.sent[0].to).toBe(PHONE_B_ID);
+    expect(decodeLocationShare(transport.sent[0].text)).toMatchObject(DEMO_POSITION);
+  });
+
+  test('messages from people nearby appear in the thread, and a shared location opens on the map', async () => {
+    const { transport } = await launch();
+    await act(() => transport.sendPhoneMessage('public'));
+    expect(screen.getByText('I’m at the cathedral gate. Are you nearby?')).toBeTruthy();
+    expect(screen.getByText(/From Phone B, to everyone nearby/)).toBeTruthy();
+    await act(() => transport.sendPhoneLocation());
+    await tap("Open map: Phone B's location");
+    expect(screen.getByText('Where Phone B is')).toBeTruthy();
+    expect(screen.getByText(/min walk/)).toBeTruthy();
+  });
+
+  test('an SOS from someone nearby is shown as danger', async () => {
+    const { transport } = await launch();
+    await act(() => transport.sendPhoneSos());
+    expect(screen.getByText('Phone B needs help.')).toBeTruthy();
+    expect(screen.getAllByText('SOS')).toHaveLength(2); // the message heading, plus your own SOS button
+    expect(screen.getByText(/From Phone B, to everyone nearby/)).toBeTruthy();
+  });
+});
+
+describe('SOS', () => {
+  test('asks once, sends with where you are, says it went, and Cancel tells everyone', async () => {
+    const { transport } = await launch();
+    await tap('SOS. Ask for help');
+    expect(screen.getByText('Send SOS?')).toBeTruthy();
+    expect(transport.sent).toHaveLength(0);
+    await tap('Send SOS');
+    expect(screen.getByText('SOS sent to everyone nearby.')).toBeTruthy();
+    expect(transport.sent[0].to).toBe('public');
+    expect(decodeLocationShare(transport.sent[0].text)).toEqual({ note: SOS_NOTE, ...DEMO_POSITION });
+    await tap('Cancel SOS');
+    expect(transport.sent[1]).toEqual({ to: 'public', text: SOS_CANCEL_NOTE });
+    expect(button('SOS. Ask for help')).toBeTruthy();
+  });
+
+  test('can be called off before sending', async () => {
+    const { transport } = await launch();
+    await tap('SOS. Ask for help');
+    await tap("Don't send SOS");
+    expect(transport.sent).toHaveLength(0);
+  });
+
+  test('with Bluetooth off it waits as Not sent yet, then goes by itself when Bluetooth is back', async () => {
+    const { transport } = await launch();
+    await act(() => transport.setBluetooth(false));
+    expect(screen.getByText('Bluetooth is off')).toBeTruthy();
+    await tap('SOS. Ask for help');
+    await tap('Send SOS');
+    expect(screen.getByText('SOS not sent yet. The app keeps trying.')).toBeTruthy();
+    expect(transport.sent).toHaveLength(0);
+    await tap('Turn on Bluetooth');
+    expect(screen.queryByText('Bluetooth is off')).toBeNull();
+    expect(screen.getByText('SOS sent to everyone nearby.')).toBeTruthy();
     expect(transport.sent).toHaveLength(1);
   });
-  test('an inbound private message is in Phone B’s private thread', async () => {
-    const { transport } = await launch();
-    await openChats();
-    await act(() => transport.sendPhoneMessage('private'));
-    expect(screen.queryByText('I’m at the north gate. Are you nearby?')).toBeNull();
-    await tap('Open private thread with Phone B');
-    expect(screen.getByText('I’m at the north gate. Are you nearby?')).toBeTruthy();
-  });
-  test('a location row opens Locate on that pin', async () => {
-    const { transport } = await launch();
-    await openChats();
-    await act(() => transport.sendPhoneLocation());
-    await tap('Open private thread with Phone B');
-    await tap('Open Phone B location in Locate');
-    expect(screen.getByText('Selected location · Phone B')).toBeTruthy();
-    expect(screen.getAllByText('51.50550, -0.11950').length).toBeGreaterThan(0);
+
+  test('with no position it still sends, without a loc line', async () => {
+    const { transport } = await launch({}, fixedLocation({ kind: 'denied' }));
+    await tap('SOS. Ask for help');
+    expect(screen.getByText('It asks everyone nearby for help.')).toBeTruthy();
+    await tap('Send SOS');
+    expect(transport.sent[0]).toEqual({ to: 'public', text: SOS_NOTE });
   });
 });
 
-describe('Locate', () => {
-  test('a location share produces a latest pin for Phone B', async () => {
-    const { transport } = await launch();
-    await act(() => transport.sendPhoneLocation());
-    await openLocate();
-    expect(screen.getByText('◆ Phone B')).toBeTruthy();
-    expect(screen.getByText('51.50550, -0.11950')).toBeTruthy();
-    expect(screen.getByText(/Offline map needs a development build/)).toBeTruthy();
-  });
-  test('denied location permission is clear and sharing is disabled', async () => {
-    await launch({}, fixedLocation({ kind: 'denied' }));
-    await openLocate();
-    expect(screen.getByText(/Location permission denied/)).toBeTruthy();
-    expect(button('Share location')).toBeDisabled();
-  });
-  test('no position fix has a separate state', async () => {
-    await launch({}, fixedLocation({ kind: 'locating' }));
-    await openLocate();
-    expect(screen.getByText(/No position fix yet/)).toBeTruthy();
-  });
-  test('share recipient picker excludes the hub and emits the contract text', async () => {
-    const { transport } = await launch();
-    await openLocate();
-    await tap('Share location');
-    expect(screen.queryByRole('button', { name: 'Share with hub' })).toBeNull();
-    await tap('Share with public channel');
-    expect(transport.sent[0]).toEqual({ to: 'public', text: 'Shared location\nloc: 51.50070,-0.12460' });
-    expect(screen.getByText('Location shared with the public channel.')).toBeTruthy();
-  });
-});
-
-test('demo controls can take the hub offline and inject a Phone B location', async () => {
-  await launch();
+test('demo controls set the story: questions stop getting through', async () => {
+  const { transport } = await launch();
   await tap('Demo controls');
-  await tap('Hub offline');
-  expect(screen.getByText('Hub mode: offline')).toBeTruthy();
-  await tap('Phone B shares a location');
-  await openLocate();
-  expect(screen.getByText('◆ Phone B')).toBeTruthy();
-});
-
-describe('two-tab shell', () => {
-  test('launches on the Info tab showing Ask, with Info and Chats in the bottom bar', async () => {
-    await launch();
-    expect(screen.getByText('Ask the hub')).toBeTruthy();
-    expect(screen.getByRole('tab', { name: 'Info' })).toBeTruthy();
-    expect(screen.getByRole('tab', { name: 'Chats' })).toBeTruthy();
-    expect(screen.queryByRole('tab', { name: 'Talk' })).toBeNull();
-    // the Info sub-switcher offers Ask and Locate
-    expect(screen.getByRole('tab', { name: 'Ask' })).toBeTruthy();
-    expect(screen.getByRole('tab', { name: 'Locate' })).toBeTruthy();
-  });
-
-  test('the pinned Ask/Locate switcher stays outside the scrolling content', async () => {
-    await launch();
-    expect(within(screen.getByTestId('main-scroll')).queryByRole('tab', { name: 'Locate' })).toBeNull();
-    await openLocate();
-    expect(screen.getByRole('header', { name: 'Locate' })).toBeTruthy();
-    expect(within(screen.getByTestId('main-scroll')).queryByRole('tab', { name: 'Ask' })).toBeNull();
-  });
-
-  test('Chats tab shows the Talk threads', async () => {
-    await launch();
-    await openChats();
-    expect(screen.getByText('Talk nearby')).toBeTruthy();
-    expect(screen.getByRole('tab', { name: 'Info' })).toBeTruthy();
-  });
-});
-
-describe('SOS emergency flow', () => {
-  const openSOS = async () => { await fireEvent.press(screen.getByRole('button', { name: 'SOS — emergency options' })); };
-
-  test('the SOS header action is a small pill, not a big button, and opens the guided steps in order', async () => {
-    await launch();
-    const sos = screen.getByRole('button', { name: 'SOS — emergency options' });
-    expect(sos).toBeTruthy();
-    await fireEvent.press(sos);
-    expect(screen.getByText('Emergency')).toBeTruthy();
-    for (const step of ['First aid — try to resolve it yourself', 'Help — reach the people around you', 'What is happening — get an analysis', 'Call for help — alert everyone on the mesh']) {
-      expect(screen.getByText(step)).toBeTruthy();
-    }
-  });
-
-  test('Send SOS + get first-aid guidance does both at once: public SOS with loc pin, and a hub question', async () => {
-    const { transport } = await launch();
-    await openSOS();
-    await tap('Send SOS + get first-aid guidance');
-    expect(transport.sent).toContainEqual({ to: 'public', text: 'SOS — I need help\nloc: 51.50070,-0.12460' });
-    expect(transport.sent).toContainEqual({ to: HUB_ID, text: 'First aid: what should I do right now?\nloc: 51.50070,-0.12460' });
-    // navigated to Info/Ask and the question is on its way (the SOS receipt stays in the sheet until it closes)
-    expect(screen.getByText('Sent')).toBeTruthy();
-  });
-
-  test('Send SOS to everyone nearby reports the receipt and lands in the public thread', async () => {
-    const { transport } = await launch();
-    await openSOS();
-    await tap('Send SOS to everyone nearby');
-    expect(transport.sent).toContainEqual({ to: 'public', text: 'SOS — I need help\nloc: 51.50070,-0.12460' });
-    expect(screen.getByText(/SOS sent to everyone on the mesh/)).toBeTruthy();
-    await tap('Close emergency options');
-    await openChats();
-    expect(screen.getByText(/SOS — I need help/)).toBeTruthy();
-  });
-
-  test('Message people nearby from the sheet goes to the Chats tab', async () => {
-    await launch();
-    await openSOS();
-    await tap('Message people nearby');
-    expect(screen.getByText('Talk nearby')).toBeTruthy();
-  });
+  await tap('Not getting through');
+  expect(transport.getHubMode()).toBe('offline');
+  await tap('More known');
+  expect(screen.getByText('A fault in the national grid. Engineers are on site.')).toBeTruthy();
 });

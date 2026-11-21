@@ -1,8 +1,9 @@
-import { Component, lazy, PropsWithChildren, Suspense, useState } from 'react';
-import { TurboModuleRegistry } from 'react-native';
+import { Component, lazy, PropsWithChildren, ReactNode, Suspense, useState } from 'react';
+import { TurboModuleRegistry, View } from 'react-native';
 import { File, Paths } from 'expo-file-system';
-import { Body, Button, Notice, styles } from '../components/ui';
-import { View } from 'react-native';
+import { Button } from '../components/ui';
+import { tokens as t } from '../theme/tokens';
+import { SchematicMap } from './SchematicMap';
 import { OfflineMapProps, isInLondon } from './types';
 
 const MapCanvas = lazy(() => import('./MapCanvas'));
@@ -16,24 +17,28 @@ function findMap(): MapFile {
   } catch { return { kind: 'missing' }; }
 }
 
-class MapBoundary extends Component<PropsWithChildren, { kind: 'ready' | 'failed' }> {
+class MapBoundary extends Component<PropsWithChildren<{ fallback: ReactNode }>, { kind: 'ready' | 'failed' }> {
   state: { kind: 'ready' | 'failed' } = { kind: 'ready' };
   static getDerivedStateFromError() { return { kind: 'failed' }; }
-  render() {
-    return this.state.kind === 'failed'
-      ? <Notice>The offline map could not open. Your position and pins are still listed below.</Notice> : this.props.children;
-  }
+  render() { return this.state.kind === 'failed' ? this.props.fallback : this.props.children; }
 }
 
+/**
+ * The street map stored on the phone (london.pmtiles + MapLibre), drawn in a
+ * development build. Anywhere it can't run — Expo Go, no map file, outside
+ * London — the same pins are drawn on the schematic map, so a topic always
+ * opens on a map, as the design asks.
+ */
 export default function OfflineMap(props: OfflineMapProps) {
   const [file, setFile] = useState(findMap);
   const position = props.focus?.position ?? props.points.find(point => point.kind === 'self')?.position;
-  if (file.kind === 'unsupported') return <Notice>Offline map needs a development build. Your position and shared pins are listed below.</Notice>;
-  if ((position && !isInLondon(position)) || file.kind === 'missing') return <View style={styles.stack}>
-    <Notice>Map not downloaded for this area. Copy london.pmtiles to this app’s Documents folder before going offline.</Notice>
-    <Button secondary title="Check for downloaded map" onPress={() => setFile(findMap())} />
+  const schematic = (note?: string) => <SchematicMap points={props.points} height={props.height} note={note} />;
+  if (file.kind === 'unsupported') return schematic();
+  if ((position && !isInLondon(position)) || file.kind === 'missing') return <View style={{ gap: t.space.xs }}>
+    {schematic('The street map is not on this phone yet. Copy london.pmtiles to the app’s Documents folder.')}
+    <Button kind="line" small title="Check for the street map" onPress={() => setFile(findMap())} />
   </View>;
-  return <MapBoundary><Suspense fallback={<Body>Opening your offline London map…</Body>}>
+  return <MapBoundary fallback={schematic()}><Suspense fallback={schematic()}>
     <MapCanvas {...props} uri={file.uri} />
   </Suspense></MapBoundary>;
 }

@@ -133,6 +133,8 @@ export function encodeLocationShare(note: string | null, lat: number, lon: numbe
  * when a fix exists, receivers also drop a pin on their maps (decodeLocationShare).
  */
 export const SOS_NOTE = 'SOS — I need help';
+/** Sent publicly when someone cancels an SOS that already went out. */
+export const SOS_CANCEL_NOTE = 'SOS cancelled — I am OK now';
 export function encodeSOS(loc: Coordinates | null): string {
   return loc ? encodeLocationShare(SOS_NOTE, loc.lat, loc.lon) : SOS_NOTE;
 }
