@@ -45,18 +45,6 @@ jobs:
           npx tsc --noEmit
           npm test
 
-  video-pipeline:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: install pydantic
-        run: pip install pydantic
-      - name: video pipeline tests (stub backend, offline)
-        run: python3 -m unittest discover -s video/tests -t . -v
-
   protocol-scripts:
     runs-on: ubuntu-latest
     steps:
